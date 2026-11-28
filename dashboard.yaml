@@ -4,22 +4,7 @@ esphome:
   on_boot:
     priority: -100
     then:
-      - wait_until:
-          condition:
-            api.connected:
-          timeout: 40s
-      - wait_until:
-          condition:
-            lambda: 'return id(homeassistant_time).now().is_valid();'
-          timeout: 10s
-      - delay: 3s  # give HA time to push all sensor states
-      - script.execute: fetch_stocks
-      - script.wait: fetch_stocks
-      - logger.log: "Updating display..."
-      - component.update: my_display
-      - delay: 10s  # 7.5" full refresh takes several seconds - never sleep mid-refresh
-      - logger.log: "Entering deep sleep now..."
-      - deep_sleep.enter: deep_sleep_1
+      - script.execute: refresh_and_sleep
   
 esp32:
   board: esp32-c3-devkitm-1
@@ -33,8 +18,7 @@ logger:
 api:
 
 # TODO
-ota: 
-
+ota:
 
 substitutions:
   finnhub_token: !secret dashboard__finnhub_token
@@ -66,15 +50,126 @@ globals:
     type: int
     restore_value: no
     initial_value: "0"
+  # Kept across deep sleep: fingerprint of what the screen currently shows,
+  # and how many wake-ups in a row skipped the redraw.
+  - id: last_signature
+    type: uint32_t
+    restore_value: yes
+    initial_value: "0"
+  - id: skipped_refreshes
+    type: int
+    restore_value: yes
+    initial_value: "0"
 
 captive_portal:
 
 deep_sleep:
   id: deep_sleep_1
-  run_duration: 3min   # safety net only; on_boot normally sleeps much earlier
+  run_duration: 3min   # safety net only; refresh_and_sleep normally sleeps much earlier
   sleep_duration: 60min
 
 script:
+  # Waits until WiFi, Home Assistant, time and sensors are ready
+  # (each step has a timeout so a missing sensor never blocks the refresh).
+  - id: refresh_and_sleep
+    mode: single
+    then:
+      - wait_until:
+          condition: wifi.connected
+          timeout: 60s
+      - wait_until:
+          condition: api.connected
+          timeout: 60s
+      - script.execute: fetch_stocks
+      - wait_until:
+          condition:
+            lambda: |-
+              return id(homeassistant_time).now().is_valid()
+                  && id(myWeather).has_state()
+                  && id(sun_rise).has_state()
+                  && id(sun_set).has_state()
+                  && id(inside_c).has_state()
+                  && id(outside_c).has_state()
+                  && id(kwh_day).has_state()
+                  && id(office_potos).has_state()
+                  && id(monstera).has_state()
+                  && id(schefflera).has_state()
+                  && id(hibiscus).has_state()
+                  && id(mandevilla).has_state();
+          timeout: 30s
+      - script.wait: fetch_stocks
+      # Only redraw (= flicker) when something visible changed noticeably.
+      - if:
+          condition:
+            lambda: |-
+              // ---- Tuning: how much a value must move to trigger a redraw ----
+              const float TEMP_STEP  = 0.5f;  // °C
+              const float KWH_STEP   = 0.5f;  // kWh
+              const float MOIST_STEP = 5.0f;  // %
+              const float STOCK_STEP = 0.5f;  // $
+              const float MOISTURE_ALERT = 10.0f;  // keep in sync with the display lambda
+              const int   MAX_SKIPS  = 2;     // force a redraw at least every 3 wake-ups
+
+              auto valid = [](text_sensor::TextSensor *s) -> bool {
+                if (!s->has_state()) return false;
+                const std::string &v = s->state;
+                return !(v.empty() || v == "unavailable" || v == "unknown");
+              };
+              std::string sig;
+              auto add = [&](text_sensor::TextSensor *s, float step) {
+                if (!valid(s)) { sig += "-|"; return; }
+                sig += std::to_string(lroundf(atof(s->state.c_str()) / step)) + "|";
+              };
+              auto add_plant = [&](text_sensor::TextSensor *s) {
+                add(s, MOIST_STEP);
+                if (valid(s) && atof(s->state.c_str()) < MOISTURE_ALERT) sig += "D|";
+              };
+
+              auto t = id(homeassistant_time).now();
+              sig += std::to_string(t.is_valid() ? t.day_of_month : 0) + "|";
+              sig += id(myWeather).state + "|";
+              sig += id(sun_rise).state + "|" + id(sun_set).state + "|";
+              add(id(gddy_stock), STOCK_STEP);
+              add(id(clvt_stock), STOCK_STEP);
+              add(id(inside_c), TEMP_STEP);
+              add(id(outside_c), TEMP_STEP);
+              add(id(kwh_day), KWH_STEP);
+              add_plant(id(office_potos));
+              add_plant(id(monstera));
+              add_plant(id(schefflera));
+              add_plant(id(hibiscus));
+              add_plant(id(mandevilla));
+
+              // FNV-1a hash of the fingerprint
+              uint32_t h = 2166136261u;
+              for (char c : sig) { h ^= (uint8_t) c; h *= 16777619u; }
+
+              if (h != id(last_signature) || id(skipped_refreshes) >= MAX_SKIPS) {
+                id(last_signature) = h;
+                id(skipped_refreshes) = 0;
+                return true;
+              }
+              id(skipped_refreshes) += 1;
+              ESP_LOGI("dashboard", "No visible change, skipping redraw (%d in a row)", id(skipped_refreshes));
+              return false;
+          then:
+            - delay: 1s
+            - component.update: my_display
+            - delay: 5s   # let the e-paper finish its refresh before sleeping
+      # Night mode: the first refresh after 02:00 sleeps straight through to 05:00
+      - if:
+          condition:
+            lambda: |-
+              auto t = id(homeassistant_time).now();
+              return t.is_valid() && t.hour >= 2 && t.hour < 5;
+          then:
+            - deep_sleep.enter:
+                id: deep_sleep_1
+                until: "05:00:00"
+                time_id: homeassistant_time
+          else:
+            - deep_sleep.enter: deep_sleep_1
+
   - id: fetch_stocks
     then:
       - http_request.get:
@@ -122,6 +217,15 @@ text_sensor:
   - platform: homeassistant
     entity_id: weather.forecast_home
     id: myWeather
+  # Next sunrise / sunset (UTC timestamps, converted to local time on screen)
+  - platform: homeassistant
+    entity_id: sun.sun
+    attribute: next_rising
+    id: sun_rise
+  - platform: homeassistant
+    entity_id: sun.sun
+    attribute: next_setting
+    id: sun_set
   - platform: homeassistant
     entity_id: sensor.electricity_kwh_day
     id: kwh_day
@@ -152,41 +256,51 @@ text_sensor:
   - platform: template
     id: clvt_stock
 
+# Each font only contains the characters it draws.
+# If you add new text (another ticker, a new plant name), add its letters here.
 font:
   - file: "fonts/Montserrat-Black.ttf"
-    id: web_font
+    id: web_font      # stocks
     size: 20
+    glyphs: " ()+-.0123456789CDGLTVY"
   - file: "fonts/Montserrat-Black.ttf"
-    id: data_font
+    id: footer_font   # "Updated HH:MM"
+    size: 16
+    glyphs: " -0123456789:Uadept"
+  - file: "fonts/Montserrat-Black.ttf"
+    id: data_font     # values, date, connecting message
     size: 30
+    glyphs: " %-.:0123456789ACDEFGIJMNOSTWabcdeghilmnoprstuvy"
   - file: "fonts/Montserrat-Black.ttf"
-    id: sensor_font
+    id: sensor_font   # box labels
     size: 22
-  - file: "gfonts://Inter@700"
-    id: font1
-    size: 24
-  - file: 'fonts/materialdesignicons-webfont.ttf'
-    id: font_mdi_large
-    size: 200
-    glyphs: &mdi-weather-glyphs
-      - "\U000F050F" # Thermometer
-      - "\U000F058E" # Humidity
-      - "\U000F0590" # Cloudy weather
-      - "\U000F0596" # Rainy weather
-      - "\U000F0598" # Snowy weather
-      - "\U000F0599" # Sunny weather
-      - "\U000F0595" # partially cloudy
-      - "\U000F1B5A" # windy
-      - "\U000F05A9" # wifi
-      - "\U000F1904" # electricity
+    glyphs: "/IKMOPSWacdefhiklnorstuvy"
   - file: 'fonts/materialdesignicons-webfont.ttf'
     id: font_weather
     size: 200
-    glyphs: *mdi-weather-glyphs
+    glyphs:
+      - "\U000F0590" # cloudy / fog / fallback
+      - "\U000F0596" # rainy
+      - "\U000F0598" # snowy
+      - "\U000F067F" # snowy-rainy
+      - "\U000F0599" # sunny
+      - "\U000F0594" # clear-night (moon)
+      - "\U000F0595" # partly cloudy
+      - "\U000F1B5A" # windy
+      - "\U000F05D6" # exceptional (alert)
   - file: 'fonts/materialdesignicons-webfont.ttf'
     id: img_font_sensor
     size: 70
-    glyphs: *mdi-weather-glyphs
+    glyphs:
+      - "\U000F050F" # thermometer
+      - "\U000F058E" # humidity / moisture
+      - "\U000F1904" # electricity
+  - file: 'fonts/materialdesignicons-webfont.ttf'
+    id: font_sun
+    size: 34
+    glyphs:
+      - "\U000F059C" # sunrise (weather-sunset-up)
+      - "\U000F059B" # sunset (weather-sunset-down)
 
 display:
   - platform: waveshare_epaper
@@ -203,183 +317,144 @@ display:
     # Waveshare driver HAT/board rev 2.2+ needs a short reset pulse;
     # the 200ms default causes faded/ghosted images.
     reset_duration: 2ms
-    # Only refresh when on_boot asks for it (avoids overlapping refreshes).
+    # Only refresh when refresh_and_sleep asks for it (avoids overlapping refreshes).
     update_interval: never
     lambda: |-
-      if(id(wifi_status) == 0){
+      if (id(wifi_status) == 0) {
         it.print(230, 230, id(data_font), "CONNECTING to WI-FI");
-      }else{
-        // Draw weather images here
-        std::string weather_string = id(myWeather).state.c_str();
-        if (weather_string == "rainy" || weather_string == "lightning" || weather_string == "pouring" || weather_string == "hail") {
-          it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0596"); 
-        } else if (weather_string == "snowy") {
-          it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0598");
-        } else if (weather_string == "sunny" || weather_string == "clear-night") {
-          it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0599");
-        } else if (weather_string == "partlycloudy") {
-          it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0595");
-        } else if (weather_string == "fog") {
-          it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0590");
-        } else if (weather_string == "windy") {
-          it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F1B5A");
-        } else {
-          it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0590");
+        return;
+      }
+
+      // ---------- Helpers ----------
+      // True when a Home Assistant sensor has a usable value
+      auto valid = [](text_sensor::TextSensor *s) -> bool {
+        if (!s->has_state()) return false;
+        const std::string &v = s->state;
+        return !(v.empty() || v == "unavailable" || v == "unknown");
+      };
+
+      // Formats a numeric sensor, or "---" if it has no usable value
+      char buf[24];
+      auto fmt = [&](text_sensor::TextSensor *s, const char *f) -> const char * {
+        if (!valid(s)) return "---";
+        snprintf(buf, sizeof(buf), f, atof(s->state.c_str()));
+        return buf;
+      };
+
+      // Rounded box with label, icon and right-aligned value.
+      // inverted = black box with white text (used for water alerts).
+      const int W = 180, H = 120, R = 10, T = 4;
+      auto draw_box = [&](int x, int y, const char *label, const char *icon, const char *value, bool inverted) {
+        it.filled_rectangle(x + R, y, W - 2 * R, T);
+        it.filled_rectangle(x + R, y + H - T, W - 2 * R, T);
+        it.filled_rectangle(x, y + R, T, H - 2 * R);
+        it.filled_rectangle(x + W - T, y + R, T, H - 2 * R);
+        it.filled_circle(x + R, y + R, R);
+        it.filled_circle(x + W - R, y + R, R);
+        it.filled_circle(x + R, y + H - R, R);
+        it.filled_circle(x + W - R, y + H - R, R);
+        Color bg = inverted ? COLOR_ON : COLOR_OFF;
+        Color fg = inverted ? COLOR_OFF : COLOR_ON;
+        it.filled_rectangle(x + T, y + T, W - 2 * T, H - 2 * T, bg);
+        it.print(x + 10, y + 10, id(sensor_font), fg, TextAlign::TOP_LEFT, label);
+        it.print(x + 40, y + 73, id(img_font_sensor), fg, TextAlign::CENTER, icon);
+        it.print(x + W - 12, y + 65, id(data_font), fg, TextAlign::TOP_RIGHT, value);
+      };
+
+      const char *ICON_TEMP  = "\U000F050F";
+      const char *ICON_POWER = "\U000F1904";
+      const char *ICON_WATER = "\U000F058E";
+
+      // Moisture box: inverted when the reading is below the alert level
+      const float MOISTURE_ALERT = 10.0f;   // % (keep in sync with refresh_and_sleep)
+      auto plant_box = [&](int x, int y, const char *label, text_sensor::TextSensor *s) {
+        bool dry = valid(s) && atof(s->state.c_str()) < MOISTURE_ALERT;
+        draw_box(x, y, label, ICON_WATER, fmt(s, "%.0f%%"), dry);
+      };
+
+      // ---------- Weather icon ----------
+      std::string w = id(myWeather).state;
+      const char *wicon = "\U000F0590";  // fallback: cloudy
+      if (w == "rainy" || w == "lightning" || w == "pouring" || w == "hail") wicon = "\U000F0596";
+      else if (w == "snowy")                         wicon = "\U000F0598";
+      else if (w == "snowy-rainy")                   wicon = "\U000F067F";
+      else if (w == "sunny")                         wicon = "\U000F0599";
+      else if (w == "clear-night")                   wicon = "\U000F0594";
+      else if (w == "partlycloudy")                  wicon = "\U000F0595";
+      else if (w == "cloudy" || w == "fog")          wicon = "\U000F0590";
+      else if (w == "windy" || w == "windy-variant") wicon = "\U000F1B5A";
+      else if (w == "exceptional")                   wicon = "\U000F05D6";
+      it.print(120, 85, id(font_weather), TextAlign::CENTER, wicon);
+
+      // ---------- Date ----------
+      auto time_now = id(homeassistant_time).now();
+      if (time_now.is_valid()) {
+        const char *months[] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
+        // ESPHome: day_of_week is 1 = Sunday ... 7 = Saturday
+        const char *days[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+        it.printf(250, 30, id(data_font), "%s", days[time_now.day_of_week - 1]);
+        it.printf(250, 70, id(data_font), "%s %d", months[time_now.month - 1], time_now.day_of_month);
+      } else {
+        it.print(250, 30, id(data_font), "---");
+      }
+
+      // ---------- Sunrise / sunset (below the date) ----------
+      // sun.sun gives ISO timestamps like "2026-11-29T06:12:34.5+00:00";
+      // convert to local HH:MM using the timezone synced from Home Assistant.
+      auto iso_to_local = [&](text_sensor::TextSensor *s, char *out, size_t n) -> const char * {
+        if (!valid(s)) return "--:--";
+        const std::string &v = s->state;
+        int Y, M, D, hh, mm, ss;
+        if (sscanf(v.c_str(), "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &hh, &mm, &ss) != 6) return "--:--";
+        long off = 0;
+        size_t p = v.find_first_of("+-", 19);
+        if (p != std::string::npos) {
+          int oh = 0, om = 0;
+          sscanf(v.c_str() + p + 1, "%d:%d", &oh, &om);
+          off = (oh * 60L + om) * 60L * (v[p] == '-' ? -1 : 1);
         }
+        // days since 1970-01-01 (civil calendar)
+        int y = Y - (M <= 2);
+        int era = (y >= 0 ? y : y - 399) / 400;
+        long yoe = y - era * 400;
+        long doy = (153L * (M + (M > 2 ? -3 : 9)) + 2) / 5 + D - 1;
+        long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        long days = era * 146097L + doe - 719468L;
+        time_t epoch = (time_t) days * 86400 + hh * 3600 + mm * 60 + ss - off;
+        ESPTime lt = ESPTime::from_epoch_local(epoch);
+        snprintf(out, n, "%02d:%02d", lt.hour, lt.minute);
+        return out;
+      };
+      char rise_buf[8], set_buf[8];
+      it.print(250, 122, id(font_sun), "\U000F059C");
+      it.print(292, 120, id(data_font), iso_to_local(id(sun_rise), rise_buf, sizeof(rise_buf)));
+      it.print(405, 122, id(font_sun), "\U000F059B");
+      it.print(447, 120, id(data_font), iso_to_local(id(sun_set), set_buf, sizeof(set_buf)));
+      // ---------- Stocks (right-aligned to the plant column) ----------
+      const int s_label_x = 560, s_right = 785, s_y = 70;
+      it.print(s_label_x, s_y, id(web_font), "GDDY");
+      it.print(s_right, s_y, id(web_font), TextAlign::TOP_RIGHT,
+               id(gddy_stock).has_state() ? id(gddy_stock).state.c_str() : "---");
+      it.print(s_label_x, s_y + 30, id(web_font), "CLVT");
+      it.print(s_right, s_y + 30, id(web_font), TextAlign::TOP_RIGHT,
+               id(clvt_stock).has_state() ? id(clvt_stock).state.c_str() : "---");
 
-        auto time_now = id(homeassistant_time).now();
-        if (time_now.is_valid()) {
-          const char* months[] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
-          it.printf(250, 110, id(data_font), "%s %d", months[time_now.month - 1], time_now.day_of_month);
-          // ESPHome: day_of_week is 1 = Sunday ... 7 = Saturday
-          const char* days[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-          it.printf(250, 70, id(data_font), "%s", days[time_now.day_of_week - 1]);
-        } else {
-          it.print(250, 70, id(data_font), "---");
-        }
+      // ---------- Sensor boxes (left) ----------
+      draw_box(20,  180, "Inside",  ICON_TEMP,  fmt(id(inside_c),  "%.1f C"), false);
+      draw_box(220, 180, "kWh/day", ICON_POWER, fmt(id(kwh_day),   "%.2f"),   false);
+      draw_box(20,  320, "Outside", ICON_TEMP,  fmt(id(outside_c), "%.1f C"), false);
+      plant_box(220, 320, "Potos", id(office_potos));
 
-        // Stock Prices Section (right-aligned to the plant column)
-        int s_label_x = 560;   // ticker labels
-        int s_right   = 785;   // right edge, matches the plant boxes
-        int s_y = 70;
-        it.print(s_label_x, s_y, id(web_font), "GDDY");
-        it.print(s_right, s_y, id(web_font), TextAlign::TOP_RIGHT,
-                 id(gddy_stock).has_state() ? id(gddy_stock).state.c_str() : "---");
-        it.print(s_label_x, s_y + 30, id(web_font), "CLVT");
-        it.print(s_right, s_y + 30, id(web_font), TextAlign::TOP_RIGHT,
-                 id(clvt_stock).has_state() ? id(clvt_stock).state.c_str() : "---");
-        // GRID LAYOUT
-        int x = 20, y = 180, w = 180, h = 120, r = 10, thickness = 4;
-        
-        // --- Box 1: Inside Temp ---
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
-        it.filled_circle(x + r, y + r, r);
-        it.filled_circle(x + w - r, y + r, r);
-        it.filled_circle(x + r, y + h - r, r);
-        it.filled_circle(x + w - r, y + h - r, r);
-        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        it.printf(x+10, y+10, id(sensor_font), "Inside");
-        it.printf(x+40, y+70, id(img_font_sensor), TextAlign::CENTER, "\U000F050F");
-        if (id(inside_c).state == "unavailable" || id(inside_c).state == "unknown") {
-          it.printf(x+65, y+65, id(data_font), "---");
-        } else {
-          it.printf(x+65, y+65, id(data_font), "%.1f C", atof(id(inside_c).state.c_str()));
-        }
+      // ---------- Plant boxes (right) ----------
+      plant_box(410, 180, "Monstera",   id(monstera));
+      plant_box(610, 180, "Schefflera", id(schefflera));
+      plant_box(410, 320, "Olivera",    id(hibiscus));
+      plant_box(610, 320, "Kalanchoe",  id(mandevilla));
 
-        // --- Box 2: kWh ---
-        x = 220;
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
-        it.filled_circle(x + r, y + r, r);
-        it.filled_circle(x + w - r, y + r, r);
-        it.filled_circle(x + r, y + h - r, r);
-        it.filled_circle(x + w - r, y + h - r, r);
-        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        it.printf(x+10, y+10, id(sensor_font), "kWh/day");
-        it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F1904");
-        if (id(kwh_day).state == "unavailable" || id(kwh_day).state == "unknown") {
-          it.printf(x+85, y+65, id(data_font), "---");
-        } else {
-          it.printf(x+75, y+65, id(data_font), "%.2f", atof(id(kwh_day).state.c_str()));
-        }
-
-        // --- Box 3: Outside Temp ---
-        x = 20; y = 320;
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
-        it.filled_circle(x + r, y + r, r);
-        it.filled_circle(x + w - r, y + r, r);
-        it.filled_circle(x + r, y + h - r, r);
-        it.filled_circle(x + w - r, y + h - r, r);
-        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        it.printf(x+10, y+10, id(sensor_font), "Outside");
-        it.printf(x+40, y+70, id(img_font_sensor), TextAlign::CENTER, "\U000F050F");
-        if (id(outside_c).state == "unavailable" || id(outside_c).state == "unknown") {
-          it.printf(x+65, y+65, id(data_font), "---");
-        } else {
-          it.printf(x+65, y+65, id(data_font), "%.1f C", atof(id(outside_c).state.c_str()));
-        }
-
-        // --- Box 4: Office Potos (moisture) ---
-        x = 220;
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
-        it.filled_circle(x + r, y + r, r);
-        it.filled_circle(x + w - r, y + r, r);
-        it.filled_circle(x + r, y + h - r, r);
-        it.filled_circle(x + w - r, y + h - r, r);
-        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        it.printf(x+10, y+10, id(sensor_font), "Potos");
-        it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F058E");
-        it.printf(x+70, y+65, id(data_font), "%s", (id(office_potos).state == "unavailable" ? "---" : (id(office_potos).state + "%").c_str()));
-
-        // --- Plant Boxes (Right Section) ---
-        x = 410; y = 180;
-        // Monstera
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
-        it.filled_circle(x + r, y + r, r);
-        it.filled_circle(x + w - r, y + r, r);
-        it.filled_circle(x + r, y + h - r, r);
-        it.filled_circle(x + w - r, y + h - r, r);
-        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        it.printf(x+10, y+10, id(sensor_font), "Monstera");
-        it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F058E");
-        it.printf(x+70,y+65, id(data_font), "%s", (id(monstera).state == "unavailable" ? "---" : (id(monstera).state + "%").c_str()));
-
-        x = 610;
-        // Schefflera
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
-        it.filled_circle(x + r, y + r, r);
-        it.filled_circle(x + w - r, y + r, r);
-        it.filled_circle(x + r, y + h - r, r);
-        it.filled_circle(x + w - r, y + h - r, r);
-        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        it.printf(x+10, y+10, id(sensor_font), "Schefflera");
-        it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F058E");
-        it.printf(x+70,y+65, id(data_font), "%s", (id(schefflera).state == "unavailable" ? "---" : (id(schefflera).state + "%").c_str()));
-
-        x = 410; y = 320;
-        // Olivera (Hibiscus)
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
-        it.filled_circle(x + r, y + r, r);
-        it.filled_circle(x + w - r, y + r, r);
-        it.filled_circle(x + r, y + h - r, r);
-        it.filled_circle(x + w - r, y + h - r, r);
-        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        it.printf(x+10, y+10, id(sensor_font), "Olivera");
-        it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F058E");
-        it.printf(x+70,y+65, id(data_font), "%s", (id(hibiscus).state == "unavailable" ? "---" : (id(hibiscus).state + "%").c_str()));
-
-        x = 610;
-        // Kalanchoe
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
-        it.filled_circle(x + r, y + r, r);
-        it.filled_circle(x + w - r, y + r, r);
-        it.filled_circle(x + r, y + h - r, r);
-        it.filled_circle(x + w - r, y + h - r, r);
-        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        it.printf(x+10, y+10, id(sensor_font), "Kalanchoe");
-        it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F058E");
-        it.printf(x+70,y+65, id(data_font), "%s", (id(mandevilla).state == "unavailable" ? "---" : (id(mandevilla).state + "%").c_str()));
+      // ---------- Footer strip ----------
+      it.filled_rectangle(20, 448, 765, 1);
+      if (time_now.is_valid()) {
+        it.printf(780, 454, id(footer_font), TextAlign::TOP_RIGHT, "Updated %02d:%02d", time_now.hour, time_now.minute);
+      } else {
+        it.print(780, 454, id(footer_font), TextAlign::TOP_RIGHT, "Updated --:--");
       }
