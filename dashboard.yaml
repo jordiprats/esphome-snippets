@@ -1,19 +1,47 @@
 esphome:
   name: dashboard
   friendly_name: dashboard
-
+  on_boot:
+    priority: -100
+    then:
+      - wait_until:
+          condition:
+            api.connected:
+          timeout: 40s
+      - wait_until:
+          condition:
+            lambda: 'return id(homeassistant_time).now().is_valid();'
+          timeout: 10s
+      - delay: 3s  # give HA time to push all sensor states
+      - script.execute: fetch_stocks
+      - script.wait: fetch_stocks
+      - logger.log: "Updating display..."
+      - component.update: my_display
+      - delay: 10s  # 7.5" full refresh takes several seconds - never sleep mid-refresh
+      - logger.log: "Entering deep sleep now..."
+      - deep_sleep.enter: deep_sleep_1
+  
 esp32:
   board: esp32-c3-devkitm-1
   framework:
     type: arduino
-
+   
 # Enable logging
 logger:
+
+# TODO
+api:
+
+# TODO
+ota: 
+
+
+substitutions:
+  finnhub_token: !secret dashboard__finnhub_token
 
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
-
   on_connect:
     then:
       - lambda: |-
@@ -23,57 +51,69 @@ wifi:
       - lambda: |-
           id(wifi_status) = 0;
 
+# Required for fetching stock data
+http_request:
+  useragent: esphome/device
+  timeout: 10s
+
 # define SPI interface
 spi:
   clk_pin: GPIO8
   mosi_pin: GPIO10
-
-# start
 
 globals:
   - id: wifi_status
     type: int
     restore_value: no
     initial_value: "0"
-  - id: first_update_done
-    type: bool
-    restore_value: no
-    initial_value: "false"
-
 
 captive_portal:
 
-# Here is deep sleep part
 deep_sleep:
   id: deep_sleep_1
-  run_duration: 1min  # Device wake up and run 60s (enough to pull data and update)
-  sleep_duration: 60min  # deep sleep for 1h
+  run_duration: 3min   # safety net only; on_boot normally sleeps much earlier
+  sleep_duration: 60min
 
 script:
-  - id: update_display
+  - id: fetch_stocks
     then:
-      - component.update: my_display
+      - http_request.get:
+          url: "https://finnhub.io/api/v1/quote?symbol=GDDY&token=${finnhub_token}"
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  json::parse_json(body, [](JsonObject root) -> bool {
+                    float price = root["c"].as<float>();
+                    float change = root["d"].as<float>();
+                    char buf[32];
+                    if (change >= 0) {
+                      snprintf(buf, sizeof(buf), "%.2f (+%.2f)", price, change);
+                    } else {
+                      snprintf(buf, sizeof(buf), "%.2f (%.2f)", price, change);
+                    }
+                    id(gddy_stock).publish_state(buf);
+                    return true;
+                  });
+      - http_request.get:
+          url: "https://finnhub.io/api/v1/quote?symbol=CLVT&token=${finnhub_token}"
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  json::parse_json(body, [](JsonObject root) -> bool {
+                    float price = root["c"].as<float>();
+                    float change = root["d"].as<float>();
+                    char buf[32];
+                    if (change >= 0) {
+                      snprintf(buf, sizeof(buf), "%.2f (+%.2f)", price, change);
+                    } else {
+                      snprintf(buf, sizeof(buf), "%.2f (%.2f)", price, change);
+                    }
+                    id(clvt_stock).publish_state(buf);
+                    return true;
+                  });
 
-interval:
-  # Condition: wifi connected && data retrieved && first time
-  - interval: 10s
-    then:
-      - if:
-          condition:
-            and:
-              - wifi.connected:
-              - lambda: "return !id(first_update_done);"
-          then:
-            - lambda: |-
-                ESP_LOGD("Display", "Updating Display...");
-            - script.execute: update_display  # Refresh immediately
-            - lambda: "id(first_update_done) = true;"
-  - interval: 59s  # run this command before 1s of run_duration end
-    then:
-      - logger.log: "Entering deep sleep now..."
-
-
-# Connect to Home Assistant to get time
 time:
   - platform: homeassistant
     id: homeassistant_time
@@ -86,8 +126,8 @@ text_sensor:
     entity_id: sensor.electricity_kwh_day
     id: kwh_day
   - platform: homeassistant
-    entity_id: sensor.worst_wifi
-    id: worst_wifi
+    entity_id: sensor.office_potos_moisture
+    id: office_potos
   - platform: homeassistant
     entity_id: sensor.inside_temperature
     id: inside_c
@@ -106,6 +146,11 @@ text_sensor:
   - platform: homeassistant
     entity_id: sensor.mandevilla_moisture
     id: mandevilla
+  # Stock Sensors
+  - platform: template
+    id: gddy_stock
+  - platform: template
+    id: clvt_stock
 
 font:
   - file: "fonts/Montserrat-Black.ttf"
@@ -117,15 +162,13 @@ font:
   - file: "fonts/Montserrat-Black.ttf"
     id: sensor_font
     size: 22
-
-  - file: "gfonts://Inter@700" #
+  - file: "gfonts://Inter@700"
     id: font1
     size: 24
-
-  - file: 'fonts/materialdesignicons-webfont.ttf' # Directory to save ttf file
+  - file: 'fonts/materialdesignicons-webfont.ttf'
     id: font_mdi_large
     size: 200
-    glyphs: &mdi-weather-glyphs # https://pictogrammers.com/library/mdi/
+    glyphs: &mdi-weather-glyphs
       - "\U000F050F" # Thermometer
       - "\U000F058E" # Humidity
       - "\U000F0590" # Cloudy weather
@@ -137,11 +180,11 @@ font:
       - "\U000F05A9" # wifi
       - "\U000F1904" # electricity
   - file: 'fonts/materialdesignicons-webfont.ttf'
-    id: font_weather # Copy the above icon and change the size to 40
+    id: font_weather
     size: 200
     glyphs: *mdi-weather-glyphs
   - file: 'fonts/materialdesignicons-webfont.ttf'
-    id: img_font_sensor # Copy the above icon and change the size to 40
+    id: img_font_sensor
     size: 70
     glyphs: *mdi-weather-glyphs
 
@@ -150,10 +193,18 @@ display:
     id: my_display
     cs_pin: GPIO3
     dc_pin: GPIO5
-    busy_pin: GPIO4
+    busy_pin:
+      number: GPIO4
+      inverted: true
     reset_pin: GPIO2
-    model: 7.50inv2
-    update_interval: 50s
+    # Many 7.5" V2 panels sold recently render faint with 7.50inv2.
+    # 7.50inv2alt uses a different init sequence that fixes it.
+    model: 7.50inv2alt
+    # Waveshare driver HAT/board rev 2.2+ needs a short reset pulse;
+    # the 200ms default causes faded/ghosted images.
+    reset_duration: 2ms
+    # Only refresh when on_boot asks for it (avoids overlapping refreshes).
+    update_interval: never
     lambda: |-
       if(id(wifi_status) == 0){
         it.print(230, 230, id(data_font), "CONNECTING to WI-FI");
@@ -161,264 +212,174 @@ display:
         // Draw weather images here
         std::string weather_string = id(myWeather).state.c_str();
         if (weather_string == "rainy" || weather_string == "lightning" || weather_string == "pouring" || weather_string == "hail") {
-          // rainy icon
           it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0596"); 
         } else if (weather_string == "snowy") {
-          // snowy icon
           it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0598");
         } else if (weather_string == "sunny" || weather_string == "clear-night") {
-          // sunny/clear icon
           it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0599");
         } else if (weather_string == "partlycloudy") {
-          // partly cloudy icon
           it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0595");
         } else if (weather_string == "fog") {
-          // maybe use cloudy icon or find a fog icon (not in your glyphs)
           it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0590");
         } else if (weather_string == "windy") {
-          // windy
           it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F1B5A");
         } else {
-          // default to cloudy
           it.printf(120, 85, id(font_weather), TextAlign::CENTER, "\U000F0590");
         }
 
         auto time_now = id(homeassistant_time).now();
-        // Month conversion
-        const char* months[] = {
-          "January", "February", "March", "April", "May", "June",
-          "July", "August", "September", "October", "November", "December"
-        };
-        const char* month_str = months[time_now.month - 1];  // Month index starts from 0
-        // Get the day
-        int day = time_now.day_of_month;
-        // Draw the date
-        it.printf(250, 110, id(data_font), "%s %d", month_str, day);
-        // Get the day of the week
-        const char* days[] = {"Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"};
-        const char* day_of_week = days[time_now.day_of_week];
-        it.printf(250, 70, id(data_font), "%s", day_of_week);
+        if (time_now.is_valid()) {
+          const char* months[] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
+          it.printf(250, 110, id(data_font), "%s %d", months[time_now.month - 1], time_now.day_of_month);
+          // ESPHome: day_of_week is 1 = Sunday ... 7 = Saturday
+          const char* days[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+          it.printf(250, 70, id(data_font), "%s", days[time_now.day_of_week - 1]);
+        } else {
+          it.print(250, 70, id(data_font), "---");
+        }
 
+        // Stock Prices Section (right-aligned to the plant column)
+        int s_label_x = 560;   // ticker labels
+        int s_right   = 785;   // right edge, matches the plant boxes
+        int s_y = 70;
+        it.print(s_label_x, s_y, id(web_font), "GDDY");
+        it.print(s_right, s_y, id(web_font), TextAlign::TOP_RIGHT,
+                 id(gddy_stock).has_state() ? id(gddy_stock).state.c_str() : "---");
+        it.print(s_label_x, s_y + 30, id(web_font), "CLVT");
+        it.print(s_right, s_y + 30, id(web_font), TextAlign::TOP_RIGHT,
+                 id(clvt_stock).has_state() ? id(clvt_stock).state.c_str() : "---");
+        // GRID LAYOUT
         int x = 20, y = 180, w = 180, h = 120, r = 10, thickness = 4;
-        // Draw four borders
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness); // Top border
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness); // Bottom border
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r); // Left border
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r); // Right border
-        // Draw four rounded corners
-        it.filled_circle(x + r, y + r, r); // Top-left corner
-        it.filled_circle(x + w - r, y + r, r); // Top-right corner
-        it.filled_circle(x + r, y + h - r, r); // Bottom-left corner
-        it.filled_circle(x + w - r, y + h - r, r); // Bottom-right corner
-        // Fill the inside with black to form a border
+        
+        // --- Box 1: Inside Temp ---
+        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
+        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
+        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
+        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
+        it.filled_circle(x + r, y + r, r);
+        it.filled_circle(x + w - r, y + r, r);
+        it.filled_circle(x + r, y + h - r, r);
+        it.filled_circle(x + w - r, y + h - r, r);
         it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        // Temperature inside
         it.printf(x+10, y+10, id(sensor_font), "Inside");
         it.printf(x+40, y+70, id(img_font_sensor), TextAlign::CENTER, "\U000F050F");
-        if (
-          strcmp(id(inside_c).state.c_str(), "unavailable") == 0 ||
-          strcmp(id(inside_c).state.c_str(), "unknown") == 0 ||
-          strcmp(id(inside_c).state.c_str(), "") == 0
-        ) {
+        if (id(inside_c).state == "unavailable" || id(inside_c).state == "unknown") {
           it.printf(x+65, y+65, id(data_font), "---");
         } else {
           it.printf(x+65, y+65, id(data_font), "%.1f C", atof(id(inside_c).state.c_str()));
         }
 
+        // --- Box 2: kWh ---
         x = 220;
-        y = 180;
-        // Draw four borders
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness); // Top border
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness); // Bottom border
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r); // Left border
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r); // Right border
-        // Draw four rounded corners
-        it.filled_circle(x + r, y + r, r); // Top-left corner
-        it.filled_circle(x + w - r, y + r, r); // Top-right corner
-        it.filled_circle(x + r, y + h - r, r); // Bottom-left corner
-        it.filled_circle(x + w - r, y + h - r, r); // Bottom-right corner
-        // Fill the inside with black to form a border
+        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
+        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
+        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
+        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
+        it.filled_circle(x + r, y + r, r);
+        it.filled_circle(x + w - r, y + r, r);
+        it.filled_circle(x + r, y + h - r, r);
+        it.filled_circle(x + w - r, y + h - r, r);
         it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        // kWh
         it.printf(x+10, y+10, id(sensor_font), "kWh/day");
         it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F1904");
-        float value = 0.0f;
-        if (
-          strcmp(id(kwh_day).state.c_str(), "unavailable") == 0 ||
-          strcmp(id(kwh_day).state.c_str(), "unknown") == 0 ||
-          strcmp(id(kwh_day).state.c_str(), "") == 0
-        ) {
+        if (id(kwh_day).state == "unavailable" || id(kwh_day).state == "unknown") {
           it.printf(x+85, y+65, id(data_font), "---");
         } else {
-          value = atof(id(kwh_day).state.c_str());
-          it.printf(x+75, y+65, id(data_font), "%.2f", value);
+          it.printf(x+75, y+65, id(data_font), "%.2f", atof(id(kwh_day).state.c_str()));
         }
 
-        x = 20;
-        y = 320;
-        // Draw four borders
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness); // Top border
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness); // Bottom border
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r); // Left border
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r); // Right border
-        // Draw four rounded corners
-        it.filled_circle(x + r, y + r, r); // Top-left corner
-        it.filled_circle(x + w - r, y + r, r); // Top-right corner
-        it.filled_circle(x + r, y + h - r, r); // Bottom-left corner
-        it.filled_circle(x + w - r, y + h - r, r); // Bottom-right corner
-        // Fill the inside with black to form a border
+        // --- Box 3: Outside Temp ---
+        x = 20; y = 320;
+        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
+        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
+        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
+        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
+        it.filled_circle(x + r, y + r, r);
+        it.filled_circle(x + w - r, y + r, r);
+        it.filled_circle(x + r, y + h - r, r);
+        it.filled_circle(x + w - r, y + h - r, r);
         it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        // Temperature outside
         it.printf(x+10, y+10, id(sensor_font), "Outside");
         it.printf(x+40, y+70, id(img_font_sensor), TextAlign::CENTER, "\U000F050F");
-        if (
-          strcmp(id(outside_c).state.c_str(), "unavailable") == 0 ||
-          strcmp(id(outside_c).state.c_str(), "unknown") == 0 ||
-          strcmp(id(outside_c).state.c_str(), "") == 0
-        ) {
+        if (id(outside_c).state == "unavailable" || id(outside_c).state == "unknown") {
           it.printf(x+65, y+65, id(data_font), "---");
         } else {
           it.printf(x+65, y+65, id(data_font), "%.1f C", atof(id(outside_c).state.c_str()));
         }
 
+        // --- Box 4: Office Potos (moisture) ---
         x = 220;
-        y = 320;
-        // Draw four borders
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness); // Top border
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness); // Bottom border
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r); // Left border
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r); // Right border
-        // Draw four rounded corners
-        it.filled_circle(x + r, y + r, r); // Top-left corner
-        it.filled_circle(x + w - r, y + r, r); // Top-right corner
-        it.filled_circle(x + r, y + h - r, r); // Bottom-left corner
-        it.filled_circle(x + w - r, y + h - r, r); // Bottom-right corner
-        // Fill the inside with black to form a border
+        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
+        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
+        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
+        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
+        it.filled_circle(x + r, y + r, r);
+        it.filled_circle(x + w - r, y + r, r);
+        it.filled_circle(x + r, y + h - r, r);
+        it.filled_circle(x + w - r, y + h - r, r);
         it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        // WiFi signal
-        it.printf(x+10, y+10, id(sensor_font), "WiFi signal");
-        it.printf(x+40, y+70, id(img_font_sensor), TextAlign::CENTER, "\U000F05A9");
-        if (
-          strcmp(id(worst_wifi).state.c_str(), "unavailable") == 0 ||
-          strcmp(id(worst_wifi).state.c_str(), "unknown") == 0 ||
-          strcmp(id(worst_wifi).state.c_str(), "") == 0
-        ) {
-          it.printf(x+65,y+65, id(data_font), "---");
-        } else {
-          it.printf(x+65, y+65, id(data_font), "%.0f dB", atof(id(worst_wifi).state.c_str()));
-        }
+        it.printf(x+10, y+10, id(sensor_font), "Potos");
+        it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F058E");
+        it.printf(x+70, y+65, id(data_font), "%s", (id(office_potos).state == "unavailable" ? "---" : (id(office_potos).state + "%").c_str()));
 
-        // Right section
-
-        x = 410;
-        y = 180;
-        // Draw four borders
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness); // Top border
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness); // Bottom border
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r); // Left border
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r); // Right border
-        // Draw four rounded corners
-        it.filled_circle(x + r, y + r, r); // Top-left corner
-        it.filled_circle(x + w - r, y + r, r); // Top-right corner
-        it.filled_circle(x + r, y + h - r, r); // Bottom-left corner
-        it.filled_circle(x + w - r, y + h - r, r); // Bottom-right corner
-        // Fill the inside with black to form a border
-        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
+        // --- Plant Boxes (Right Section) ---
+        x = 410; y = 180;
         // Monstera
+        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
+        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
+        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
+        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
+        it.filled_circle(x + r, y + r, r);
+        it.filled_circle(x + w - r, y + r, r);
+        it.filled_circle(x + r, y + h - r, r);
+        it.filled_circle(x + w - r, y + h - r, r);
+        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
         it.printf(x+10, y+10, id(sensor_font), "Monstera");
         it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F058E");
-        if (
-          strcmp(id(monstera).state.c_str(), "unavailable") == 0 ||
-          strcmp(id(monstera).state.c_str(), "unknown") == 0 ||
-          strcmp(id(monstera).state.c_str(), "") == 0
-        ) {
-          it.printf(x+70,y+65, id(data_font), "---");
-        } else {
-          it.printf(x+70,y+65, id(data_font), "%s%%", id(monstera).state.c_str());
-        }
+        it.printf(x+70,y+65, id(data_font), "%s", (id(monstera).state == "unavailable" ? "---" : (id(monstera).state + "%").c_str()));
 
         x = 610;
-        y = 180;
-        // Draw four borders
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness); // Top border
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness); // Bottom border
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r); // Left border
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r); // Right border
-        // Draw four rounded corners
-        it.filled_circle(x + r, y + r, r); // Top-left corner
-        it.filled_circle(x + w - r, y + r, r); // Top-right corner
-        it.filled_circle(x + r, y + h - r, r); // Bottom-left corner
-        it.filled_circle(x + w - r, y + h - r, r); // Bottom-right corner
-        // Fill the inside with black to form a border
-        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
         // Schefflera
+        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
+        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
+        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
+        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
+        it.filled_circle(x + r, y + r, r);
+        it.filled_circle(x + w - r, y + r, r);
+        it.filled_circle(x + r, y + h - r, r);
+        it.filled_circle(x + w - r, y + h - r, r);
+        it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
         it.printf(x+10, y+10, id(sensor_font), "Schefflera");
         it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F058E");
-        if (
-          strcmp(id(schefflera).state.c_str(), "unavailable") == 0 ||
-          strcmp(id(schefflera).state.c_str(), "unknown") == 0 ||
-          strcmp(id(schefflera).state.c_str(), "") == 0
-        ) {
-          it.printf(x+70,y+65, id(data_font), "---");
-        } else {
-          it.printf(x+70,y+65, id(data_font), "%s%%", id(schefflera).state.c_str());
-        }
+        it.printf(x+70,y+65, id(data_font), "%s", (id(schefflera).state == "unavailable" ? "---" : (id(schefflera).state + "%").c_str()));
 
-        
-
-        x = 410;
-        y = 320;
-        // Draw four borders
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness); // Top border
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness); // Bottom border
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r); // Left border
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r); // Right border
-        // Draw four rounded corners
-        it.filled_circle(x + r, y + r, r); // Top-left corner
-        it.filled_circle(x + w - r, y + r, r); // Top-right corner
-        it.filled_circle(x + r, y + h - r, r); // Bottom-left corner
-        it.filled_circle(x + w - r, y + h - r, r); // Bottom-right corner
-        // Fill the inside with black to form a border
+        x = 410; y = 320;
+        // Olivera (Hibiscus)
+        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
+        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
+        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
+        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
+        it.filled_circle(x + r, y + r, r);
+        it.filled_circle(x + w - r, y + r, r);
+        it.filled_circle(x + r, y + h - r, r);
+        it.filled_circle(x + w - r, y + h - r, r);
         it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        // Hibiscus
         it.printf(x+10, y+10, id(sensor_font), "Olivera");
         it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F058E");
-        if (
-          strcmp(id(hibiscus).state.c_str(), "unavailable") == 0 ||
-          strcmp(id(hibiscus).state.c_str(), "unknown") == 0 ||
-          strcmp(id(hibiscus).state.c_str(), "") == 0
-        ) {
-          it.printf(x+70,y+65, id(data_font), "---");
-        } else {
-          it.printf(x+70,y+65, id(data_font), "%s%%", id(hibiscus).state.c_str());
-        }
-
+        it.printf(x+70,y+65, id(data_font), "%s", (id(hibiscus).state == "unavailable" ? "---" : (id(hibiscus).state + "%").c_str()));
 
         x = 610;
-        y = 320;
-        // Draw four borders
-        it.filled_rectangle(x + r, y, w - 2 * r, thickness); // Top border
-        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness); // Bottom border
-        it.filled_rectangle(x, y + r, thickness, h - 2 * r); // Left border
-        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r); // Right border
-        // Draw four rounded corners
-        it.filled_circle(x + r, y + r, r); // Top-left corner
-        it.filled_circle(x + w - r, y + r, r); // Top-right corner
-        it.filled_circle(x + r, y + h - r, r); // Bottom-left corner
-        it.filled_circle(x + w - r, y + h - r, r); // Bottom-right corner
-        // Fill the inside with black to form a border
+        // Kalanchoe
+        it.filled_rectangle(x + r, y, w - 2 * r, thickness);
+        it.filled_rectangle(x + r, y + h - thickness, w - 2 * r, thickness);
+        it.filled_rectangle(x, y + r, thickness, h - 2 * r);
+        it.filled_rectangle(x + w - thickness, y + r, thickness, h - 2 * r);
+        it.filled_circle(x + r, y + r, r);
+        it.filled_circle(x + w - r, y + r, r);
+        it.filled_circle(x + r, y + h - r, r);
+        it.filled_circle(x + w - r, y + h - r, r);
         it.filled_rectangle(x + thickness, y + thickness, w - 2 * thickness, h - 2 * thickness, COLOR_OFF);
-        // Mandevilla
-        it.printf(x+10, y+10, id(sensor_font), "Mandevilla");
+        it.printf(x+10, y+10, id(sensor_font), "Kalanchoe");
         it.printf(x+40, y+75, id(img_font_sensor), TextAlign::CENTER, "\U000F058E");
-        if (
-          strcmp(id(mandevilla).state.c_str(), "unavailable") == 0 ||
-          strcmp(id(mandevilla).state.c_str(), "unknown") == 0 ||
-          strcmp(id(mandevilla).state.c_str(), "") == 0
-        ) {
-          it.printf(x+70,y+65, id(data_font), "---");
-        } else {
-          it.printf(x+70,y+65, id(data_font), "%s%%", id(mandevilla).state.c_str());
-        }
-        
+        it.printf(x+70,y+65, id(data_font), "%s", (id(mandevilla).state == "unavailable" ? "---" : (id(mandevilla).state + "%").c_str()));
       }
