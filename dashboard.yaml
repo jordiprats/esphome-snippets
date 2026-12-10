@@ -14,11 +14,14 @@ esp32:
 # Enable logging
 logger:
 
-# TODO
+# TODO: Enable Home Assistant API
 api:
+  encryption:
+    key: 
 
-# TODO
 ota:
+  - platform: esphome
+    encryption:
 
 substitutions:
   finnhub_token: !secret dashboard__finnhub_token
@@ -86,6 +89,7 @@ script:
             lambda: |-
               return id(homeassistant_time).now().is_valid()
                   && id(myWeather).has_state()
+                  && id(w_wind).has_state()
                   && id(sun_rise).has_state()
                   && id(sun_set).has_state()
                   && id(inside_c).has_state()
@@ -108,6 +112,7 @@ script:
               const float MOIST_STEP = 5.0f;  // %
               const float STOCK_STEP = 0.5f;  // $
               const float MOISTURE_ALERT = 10.0f;  // keep in sync with the display lambda
+              const float BATTERY_ALERT  = 10.0f;  // keep in sync with the display lambda
               const int   MAX_SKIPS  = 2;     // force a redraw at least every 3 wake-ups
 
               auto valid = [](text_sensor::TextSensor *s) -> bool {
@@ -120,7 +125,9 @@ script:
                 if (!valid(s)) { sig += "-|"; return; }
                 sig += std::to_string(lroundf(atof(s->state.c_str()) / step)) + "|";
               };
-              auto add_plant = [&](text_sensor::TextSensor *s) {
+              auto add_plant = [&](text_sensor::TextSensor *s, text_sensor::TextSensor *bat) {
+                if (valid(bat) && atof(bat->state.c_str()) < BATTERY_ALERT)
+                  sig += "B" + std::to_string(lroundf(atof(bat->state.c_str()))) + "|";
                 add(s, MOIST_STEP);
                 if (valid(s) && atof(s->state.c_str()) < MOISTURE_ALERT) sig += "D|";
               };
@@ -129,16 +136,28 @@ script:
               sig += std::to_string(t.is_valid() ? t.day_of_month : 0) + "|";
               sig += id(myWeather).state + "|";
               sig += id(sun_rise).state + "|" + id(sun_set).state + "|";
-              add(id(gddy_stock), STOCK_STEP);
-              add(id(clvt_stock), STOCK_STEP);
+              add(id(w_humidity), 5.0f);
+              add(id(w_wind), 5.0f);
+              add(id(w_bearing), 45.0f);
+              add(id(w_pressure), 2.0f);
+              add(id(w_uv), 1.0f);
+              // price (rounded) + direction of the day's change
+              auto add_stock = [&](text_sensor::TextSensor *s) {
+                float price = 0, change = 0;
+                if (!s->has_state() || sscanf(s->state.c_str(), "%f (%f)", &price, &change) != 2) { sig += "-|"; return; }
+                sig += std::to_string(lroundf(price / STOCK_STEP));
+                sig += change > 0 ? "U|" : (change < 0 ? "D|" : "=|");
+              };
+              add_stock(id(gddy_stock));
+              add_stock(id(clvt_stock));
               add(id(inside_c), TEMP_STEP);
               add(id(outside_c), TEMP_STEP);
               add(id(kwh_day), KWH_STEP);
-              add_plant(id(office_potos));
-              add_plant(id(monstera));
-              add_plant(id(schefflera));
-              add_plant(id(hibiscus));
-              add_plant(id(mandevilla));
+              add_plant(id(office_potos), id(office_potos_bat));
+              add_plant(id(monstera), id(monstera_bat));
+              add_plant(id(schefflera), id(schefflera_bat));
+              add_plant(id(hibiscus), id(hibiscus_bat));
+              add_plant(id(mandevilla), id(mandevilla_bat));
 
               // FNV-1a hash of the fingerprint
               uint32_t h = 2166136261u;
@@ -180,16 +199,20 @@ script:
               - lambda: |-
                   json::parse_json(body, [](JsonObject root) -> bool {
                     float price = root["c"].as<float>();
-                    float change = root["d"].as<float>();
+                    float pct = root["dp"].as<float>();   // % change vs previous close
                     char buf[32];
-                    if (change >= 0) {
-                      snprintf(buf, sizeof(buf), "%.2f (+%.2f)", price, change);
-                    } else {
-                      snprintf(buf, sizeof(buf), "%.2f (%.2f)", price, change);
-                    }
+                    snprintf(buf, sizeof(buf), "%.2f (%+.2f)", price, pct);
                     id(gddy_stock).publish_state(buf);
                     return true;
                   });
+              - logger.log:
+                  format: "GDDY: HTTP %d"
+                  args: ['response->status_code']
+          on_error:
+            then:
+              - logger.log:
+                  level: WARN
+                  format: "GDDY request failed"
       - http_request.get:
           url: "https://finnhub.io/api/v1/quote?symbol=CLVT&token=${finnhub_token}"
           capture_response: true
@@ -198,25 +221,52 @@ script:
               - lambda: |-
                   json::parse_json(body, [](JsonObject root) -> bool {
                     float price = root["c"].as<float>();
-                    float change = root["d"].as<float>();
+                    float pct = root["dp"].as<float>();   // % change vs previous close
                     char buf[32];
-                    if (change >= 0) {
-                      snprintf(buf, sizeof(buf), "%.2f (+%.2f)", price, change);
-                    } else {
-                      snprintf(buf, sizeof(buf), "%.2f (%.2f)", price, change);
-                    }
+                    snprintf(buf, sizeof(buf), "%.2f (%+.2f)", price, pct);
                     id(clvt_stock).publish_state(buf);
                     return true;
                   });
+              - logger.log:
+                  format: "CLVT: HTTP %d"
+                  args: ['response->status_code']
+          on_error:
+            then:
+              - logger.log:
+                  level: WARN
+                  format: "CLVT request failed"
 
 time:
   - platform: homeassistant
     id: homeassistant_time
+    # Home Assistant also sends this; set explicitly so it's right from boot.
+    timezone: Europe/Madrid
 
 text_sensor:
   - platform: homeassistant
     entity_id: weather.forecast_home
     id: myWeather
+  # Current conditions straight from the weather entity's attributes
+  - platform: homeassistant
+    entity_id: weather.forecast_home
+    attribute: humidity
+    id: w_humidity
+  - platform: homeassistant
+    entity_id: weather.forecast_home
+    attribute: wind_speed
+    id: w_wind
+  - platform: homeassistant
+    entity_id: weather.forecast_home
+    attribute: wind_bearing
+    id: w_bearing
+  - platform: homeassistant
+    entity_id: weather.forecast_home
+    attribute: pressure
+    id: w_pressure
+  - platform: homeassistant
+    entity_id: weather.forecast_home
+    attribute: uv_index
+    id: w_uv
   # Next sunrise / sunset (UTC timestamps, converted to local time on screen)
   - platform: homeassistant
     entity_id: sun.sun
@@ -250,6 +300,22 @@ text_sensor:
   - platform: homeassistant
     entity_id: sensor.mandevilla_moisture
     id: mandevilla
+  # Plant sensor batteries (icon shown in the box when below 10%)
+  - platform: homeassistant
+    entity_id: sensor.office_potos_battery
+    id: office_potos_bat
+  - platform: homeassistant
+    entity_id: sensor.monstera_battery
+    id: monstera_bat
+  - platform: homeassistant
+    entity_id: sensor.schefflera_battery
+    id: schefflera_bat
+  - platform: homeassistant
+    entity_id: sensor.hibiscus_battery
+    id: hibiscus_bat
+  - platform: homeassistant
+    entity_id: sensor.mandevilla_battery
+    id: mandevilla_bat
   # Stock Sensors
   - platform: template
     id: gddy_stock
@@ -260,21 +326,21 @@ text_sensor:
 # If you add new text (another ticker, a new plant name), add its letters here.
 font:
   - file: "fonts/Montserrat-Black.ttf"
-    id: web_font      # stocks
+    id: web_font      # stocks + sunrise/sunset
     size: 20
-    glyphs: " ()+-.0123456789CDGLTVY"
+    glyphs: " %()+-.:0123456789CDGLTVY"
   - file: "fonts/Montserrat-Black.ttf"
-    id: footer_font   # "Updated HH:MM"
+    id: footer_font   # "Updated HH:MM" + battery %
     size: 16
-    glyphs: " -0123456789:Uadept"
+    glyphs: " %-0123456789:Uadept"
   - file: "fonts/Montserrat-Black.ttf"
     id: data_font     # values, date, connecting message
     size: 30
-    glyphs: " %-.:0123456789ACDEFGIJMNOSTWabcdeghilmnoprstuvy"
+    glyphs: " %-.0123456789ACDEFGIJMNOSTWabcdeghilmnoprstuvy"
   - file: "fonts/Montserrat-Black.ttf"
-    id: sensor_font   # box labels
+    id: sensor_font   # box labels + current conditions
     size: 22
-    glyphs: "/IKMOPSWacdefhiklnorstuvy"
+    glyphs: " %-./0123456789EHIKMNOPSUVWacdefghiklmnorstuvy"
   - file: 'fonts/materialdesignicons-webfont.ttf'
     id: font_weather
     size: 200
@@ -296,8 +362,14 @@ font:
       - "\U000F058E" # humidity / moisture
       - "\U000F1904" # electricity
   - file: 'fonts/materialdesignicons-webfont.ttf'
+    id: font_small_icon
+    size: 24
+    glyphs:
+      - "\U000F058E" # humidity (same icon as the plants, smaller)
+      - "\U000F0083" # battery-alert (low plant sensor battery)
+  - file: 'fonts/materialdesignicons-webfont.ttf'
     id: font_sun
-    size: 34
+    size: 26
     glyphs:
       - "\U000F059C" # sunrise (weather-sunset-up)
       - "\U000F059B" # sunset (weather-sunset-down)
@@ -365,26 +437,42 @@ display:
       const char *ICON_POWER = "\U000F1904";
       const char *ICON_WATER = "\U000F058E";
 
-      // Moisture box: inverted when the reading is below the alert level
+      // Moisture box: inverted when the reading is below the alert level,
+      // battery icon in the top-right corner when the sensor battery is low.
       const float MOISTURE_ALERT = 10.0f;   // % (keep in sync with refresh_and_sleep)
-      auto plant_box = [&](int x, int y, const char *label, text_sensor::TextSensor *s) {
+      const float BATTERY_ALERT  = 10.0f;   // % (keep in sync with refresh_and_sleep)
+      auto plant_box = [&](int x, int y, const char *label,
+                           text_sensor::TextSensor *s, text_sensor::TextSensor *bat) {
         bool dry = valid(s) && atof(s->state.c_str()) < MOISTURE_ALERT;
         draw_box(x, y, label, ICON_WATER, fmt(s, "%.0f%%"), dry);
+        if (valid(bat) && atof(bat->state.c_str()) < BATTERY_ALERT) {
+          Color fg = dry ? COLOR_OFF : COLOR_ON;
+          const int icon_r = x + W - 10;
+          it.print(icon_r, y + 10, id(font_small_icon), fg, TextAlign::TOP_RIGHT, "\U000F0083");
+          // Single-digit percentage in small text, always right under the icon
+          int pct = lroundf(atof(bat->state.c_str()));
+          if (pct >= 0 && pct <= 9) {
+            char bp[6];
+            snprintf(bp, sizeof(bp), "%d%%", pct);
+            it.print(icon_r, y + 36, id(footer_font), fg, TextAlign::TOP_RIGHT, bp);
+          }
+        }
       };
 
       // ---------- Weather icon ----------
-      std::string w = id(myWeather).state;
-      const char *wicon = "\U000F0590";  // fallback: cloudy
-      if (w == "rainy" || w == "lightning" || w == "pouring" || w == "hail") wicon = "\U000F0596";
-      else if (w == "snowy")                         wicon = "\U000F0598";
-      else if (w == "snowy-rainy")                   wicon = "\U000F067F";
-      else if (w == "sunny")                         wicon = "\U000F0599";
-      else if (w == "clear-night")                   wicon = "\U000F0594";
-      else if (w == "partlycloudy")                  wicon = "\U000F0595";
-      else if (w == "cloudy" || w == "fog")          wicon = "\U000F0590";
-      else if (w == "windy" || w == "windy-variant") wicon = "\U000F1B5A";
-      else if (w == "exceptional")                   wicon = "\U000F05D6";
-      it.print(120, 85, id(font_weather), TextAlign::CENTER, wicon);
+      // Home Assistant condition -> icon 
+      auto cond_icon = [](const std::string &w) -> const char * {
+        if (w == "rainy" || w == "lightning" || w == "lightning-rainy" || w == "pouring" || w == "hail") return "\U000F0596";
+        if (w == "snowy")                         return "\U000F0598";
+        if (w == "snowy-rainy")                   return "\U000F067F";
+        if (w == "sunny")                         return "\U000F0599";
+        if (w == "clear-night")                   return "\U000F0594";
+        if (w == "partlycloudy")                  return "\U000F0595";
+        if (w == "windy" || w == "windy-variant") return "\U000F1B5A";
+        if (w == "exceptional")                   return "\U000F05D6";
+        return "\U000F0590";  // cloudy, fog, anything else
+      };
+      it.print(120, 85, id(font_weather), TextAlign::CENTER, cond_icon(id(myWeather).state));
 
       // ---------- Date ----------
       auto time_now = id(homeassistant_time).now();
@@ -398,9 +486,42 @@ display:
         it.print(250, 30, id(data_font), "---");
       }
 
-      // ---------- Sunrise / sunset (below the date) ----------
+      // ---------- Current conditions (2x2 below the date) ----------
+      // Line 2: wind speed + direction letter (8-point compass)
+      if (valid(id(w_wind))) {
+        const char *dirs[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+        const char *dir = "";
+        if (valid(id(w_bearing))) {
+          float b = fmodf(atof(id(w_bearing).state.c_str()) + 22.5f, 360.0f);
+          if (b < 0) b += 360.0f;
+          dir = dirs[(int) (b / 45.0f) % 8];
+        }
+        it.printf(250, 144, id(sensor_font), "%.0f km/h %s", atof(id(w_wind).state.c_str()), dir);
+      } else {
+        it.print(250, 144, id(sensor_font), "--- km/h");
+      }
+      it.print(540, 144, id(sensor_font), TextAlign::TOP_RIGHT, fmt(id(w_pressure), "%.0f mmHg"));
+      // Line 1: humidity (small drop icon) + UV index
+      it.print(250, 116, id(font_small_icon), "\U000F058E");
+      it.print(278, 114, id(sensor_font), fmt(id(w_humidity), "%.0f%%"));
+      // UV: white-on-black "pill" from High (6+) on the WHO scale
+      const long UV_ALERT = 6;
+      bool uv_high = valid(id(w_uv)) && lroundf(atof(id(w_uv).state.c_str())) >= UV_ALERT;
+      const char *uv_txt = fmt(id(w_uv), "UV %.0f");
+      if (uv_high) {
+        int bx, by, bw, bh;
+        it.get_text_bounds(529, 114, uv_txt, id(sensor_font), TextAlign::TOP_RIGHT, &bx, &by, &bw, &bh);
+        it.filled_rectangle(bx, 116, bw, 22);
+        it.filled_circle(bx, 127, 11);
+        it.filled_circle(bx + bw, 127, 11);
+        it.print(529, 114, id(sensor_font), COLOR_OFF, TextAlign::TOP_RIGHT, uv_txt);
+      } else {
+        it.print(540, 114, id(sensor_font), TextAlign::TOP_RIGHT, uv_txt);
+      }
+
+      // ---------- Sunrise / sunset (above the stocks) ----------
       // sun.sun gives ISO timestamps like "2026-11-29T06:12:34.5+00:00";
-      // convert to local HH:MM using the timezone synced from Home Assistant.
+      // convert to local HH:MM using the device timezone.
       auto iso_to_local = [&](text_sensor::TextSensor *s, char *out, size_t n) -> const char * {
         if (!valid(s)) return "--:--";
         const std::string &v = s->state;
@@ -426,33 +547,54 @@ display:
         return out;
       };
       char rise_buf[8], set_buf[8];
-      it.print(250, 122, id(font_sun), "\U000F059C");
-      it.print(292, 120, id(data_font), iso_to_local(id(sun_rise), rise_buf, sizeof(rise_buf)));
-      it.print(405, 122, id(font_sun), "\U000F059B");
-      it.print(447, 120, id(data_font), iso_to_local(id(sun_set), set_buf, sizeof(set_buf)));
+      it.print(560, 30, id(font_sun), "\U000F059C");
+      it.print(592, 32, id(web_font), iso_to_local(id(sun_rise), rise_buf, sizeof(rise_buf)));
+      it.print(695, 30, id(font_sun), "\U000F059B");
+      it.print(790, 32, id(web_font), TextAlign::TOP_RIGHT, iso_to_local(id(sun_set), set_buf, sizeof(set_buf)));
+
       // ---------- Stocks (right-aligned to the plant column) ----------
-      const int s_label_x = 560, s_right = 785, s_y = 70;
-      it.print(s_label_x, s_y, id(web_font), "GDDY");
-      it.print(s_right, s_y, id(web_font), TextAlign::TOP_RIGHT,
-               id(gddy_stock).has_state() ? id(gddy_stock).state.c_str() : "---");
-      it.print(s_label_x, s_y + 30, id(web_font), "CLVT");
-      it.print(s_right, s_y + 30, id(web_font), TextAlign::TOP_RIGHT,
-               id(clvt_stock).has_state() ? id(clvt_stock).state.c_str() : "---");
+      // s_y = 90 centres the two stock lines between the sun row and the boxes
+      // Fixed columns so the arrows line up: TICKER | price | ▲▼ | ±percent
+      const int s_label_x = 560, s_right = 790, s_y = 90;
+      const int PCT_W     = 62;                        // room for the widest % ("-9.9%")
+      const int ARROW_CX  = s_right - PCT_W - 12;      // arrow centre (same on both lines)
+      const int PRICE_R   = ARROW_CX - 13;             // price right edge
+      // (state is "103.07 (-1.97)"; price and % change vs previous close)
+      auto stock_line = [&](int y, const char *ticker, text_sensor::TextSensor *s) {
+        it.print(s_label_x, y, id(web_font), ticker);
+        float price = 0, change = 0;
+        if (!s->has_state() || sscanf(s->state.c_str(), "%f (%f)", &price, &change) != 2) {
+          it.print(s_right, y, id(web_font), TextAlign::TOP_RIGHT, "---");
+          return;
+        }
+        char ch[12], pr[12];
+        // 1 decimal (0 above 10%) so it always fits the % column
+        snprintf(ch, sizeof(ch), fabsf(change) >= 10.0f ? "%+.0f%%" : "%+.1f%%", change);
+        snprintf(pr, sizeof(pr), "%.2f", price);
+        it.print(s_right, y, id(web_font), TextAlign::TOP_RIGHT, ch);   // % change
+        if (change > 0)      it.filled_triangle(ARROW_CX, y + 3, ARROW_CX - 8, y + 17, ARROW_CX + 8, y + 17);  // ▲
+        else if (change < 0) it.filled_triangle(ARROW_CX - 8, y + 3, ARROW_CX + 8, y + 3, ARROW_CX, y + 17);  // ▼
+        it.print(PRICE_R, y, id(web_font), TextAlign::TOP_RIGHT, pr);   // price
+      };
+      stock_line(s_y,      "GDDY", id(gddy_stock));
+      stock_line(s_y + 30, "CLVT", id(clvt_stock));
+
+      // ---------- Divider lines ----------
+      it.filled_rectangle(550, 25, 2, 140);    // conditions | sun + stocks
 
       // ---------- Sensor boxes (left) ----------
-      draw_box(20,  180, "Inside",  ICON_TEMP,  fmt(id(inside_c),  "%.1f C"), false);
-      draw_box(220, 180, "kWh/day", ICON_POWER, fmt(id(kwh_day),   "%.2f"),   false);
-      draw_box(20,  320, "Outside", ICON_TEMP,  fmt(id(outside_c), "%.1f C"), false);
-      plant_box(220, 320, "Potos", id(office_potos));
+      draw_box(20,  190, "Inside",  ICON_TEMP,  fmt(id(inside_c),  "%.1f C"), false);
+      draw_box(220, 190, "kWh/day", ICON_POWER, fmt(id(kwh_day),   "%.2f"),   false);
+      draw_box(20,  326, "Outside", ICON_TEMP,  fmt(id(outside_c), "%.1f C"), false);
+      plant_box(220, 326, "Potos", id(office_potos), id(office_potos_bat));
 
       // ---------- Plant boxes (right) ----------
-      plant_box(410, 180, "Monstera",   id(monstera));
-      plant_box(610, 180, "Schefflera", id(schefflera));
-      plant_box(410, 320, "Olivera",    id(hibiscus));
-      plant_box(610, 320, "Kalanchoe",  id(mandevilla));
+      plant_box(410, 190, "Monstera",   id(monstera),   id(monstera_bat));
+      plant_box(610, 190, "Schefflera", id(schefflera), id(schefflera_bat));
+      plant_box(410, 326, "Olivera",    id(hibiscus),   id(hibiscus_bat));
+      plant_box(610, 326, "Kalanchoe",  id(mandevilla), id(mandevilla_bat));
 
       // ---------- Footer strip ----------
-      it.filled_rectangle(20, 448, 765, 1);
       if (time_now.is_valid()) {
         it.printf(780, 454, id(footer_font), TextAlign::TOP_RIGHT, "Updated %02d:%02d", time_now.hour, time_now.minute);
       } else {
